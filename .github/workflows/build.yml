@@ -1,0 +1,106 @@
+name: Build & Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: release
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.dep.outputs.page_url }}
+    env:
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.event.repository.name }}
+      BUILD: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack uploaded zip
+        run: |
+          unzip -q -o radio-app.zip
+          cp -a radio-app/. .
+          if [ -f index.html ]; then mkdir -p www && cp index.html www/index.html; fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Bundle app (offline stations, hls, config)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BASE=https://raw.githubusercontent.com/ranjithkannankattil/ranjithkannankattil.github.io/main/js/stations/
+          VURL="https://${OWNER,,}.github.io/$REPO/version.json"
+          mkdir -p www/stations pages
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/ranjithkannankattil/ranjithkannankattil.github.io/contents/js/stations | jq -r '.[].name | select(endswith(".js"))' > names.txt || true
+          [ -s names.txt ] || printf '%s\n' malayalam.js hindi.js tamil.js telugu.js kannada.js english-music.js english-news.js english-talk.js more-indian.js > names.txt
+          : > ok.txt
+          while read f; do curl -fsSL "$BASE$f" -o "www/stations/$f" && echo "$f" >> ok.txt; done < names.txt
+          jq -R . ok.txt | jq -s . > www/stations/index.json
+          curl -fsSL https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js -o www/hls.min.js
+          sed -i "s#__VERSION_URL__#$VURL#" www/extras.js
+          echo "{\"build\":$BUILD,\"apk\":\"https://github.com/$OWNER/$REPO/releases/latest/download/radio.apk\"}" > pages/version.json
+          cat > capacitor.config.json <<CFG
+          {
+            "appId": "info.savidya.liveradio",
+            "appName": "Radio Savidya",
+            "webDir": "www",
+            "server": { "androidScheme": "https", "cleartext": true },
+            "android": { "allowMixedContent": true }
+          }
+          CFG
+          wc -l < ok.txt
+      - name: Build Android
+        run: |
+          npm install --legacy-peer-deps
+          cp node_modules/@jofr/capacitor-media-session/dist/plugin.js www/media-session.js
+          npx cap add android
+          npx cap sync android
+          sed -i "s#</application>#<meta-data android:name=\"com.google.android.gms.ads.APPLICATION_ID\" android:value=\"ca-app-pub-4323944280961871~4270973293\"/></application>#" android/app/src/main/AndroidManifest.xml
+          sed -i "s/versionCode [0-9]*/versionCode $BUILD/; s/versionName \"[^\"]*\"/versionName \"1.$BUILD\"/" android/app/build.gradle
+          cd android && ./gradlew assembleRelease
+      - name: Signing key (auto-created once)
+        env:
+          KS_PASS: ${{ secrets.KS_PASS }}
+        run: |
+          if [ ! -f ks.enc ]; then
+            keytool -genkeypair -keystore ks.jks -alias radio -keyalg RSA -keysize 2048 -validity 10000 -storepass "$KS_PASS" -keypass "$KS_PASS" -dname "CN=Radio Savidya"
+            openssl enc -aes-256-cbc -pbkdf2 -salt -in ks.jks -out ks.enc -pass env:KS_PASS
+            git config user.name "bot"
+            git config user.email "bot@users.noreply.github.com"
+            git add ks.enc
+            git commit -m "add signing key"
+            git push
+          else
+            openssl enc -d -aes-256-cbc -pbkdf2 -in ks.enc -out ks.jks -pass env:KS_PASS
+          fi
+      - name: Sign APK
+        env:
+          KS_PASS: ${{ secrets.KS_PASS }}
+        run: |
+          BT=$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)
+          D=android/app/build/outputs/apk/release
+          $BT/zipalign -p -f 4 $D/app-release-unsigned.apk aligned.apk
+          $BT/apksigner sign --ks ks.jks --ks-pass pass:$KS_PASS --ks-key-alias radio --out radio.apk aligned.apk
+      - name: Publish APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Live Radio ${{ github.run_number }}
+          files: radio.apk
+          make_latest: true
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages
+      - id: dep
+        uses: actions/deploy-pages@v4
